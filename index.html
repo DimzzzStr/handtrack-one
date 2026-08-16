@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Retrolens Web</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #000; overflow: hidden; font-family: -apple-system, system-ui, sans-serif;
+    touch-action: none;
+  }
+  #stage { position: relative; width: 100vw; height: 100vh; }
+  video { display: none; }
+  canvas#output {
+    position: absolute; top: 0; left: 0;
+    width: 100%; height: 100%; object-fit: cover;
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    justify-content: space-between; pointer-events: none;
+  }
+  #topbar {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 16px; pointer-events: auto;
+  }
+  .pill {
+    background: rgba(0,0,0,0.5); color: #fff; padding: 8px 14px;
+    border-radius: 999px; font-size: 13px; backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.15);
+  }
+  #filterName {
+    font-weight: 600; letter-spacing: 0.5px;
+  }
+  #switchCam {
+    background: rgba(0,0,0,0.5); color: #fff; border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 999px; width: 40px; height: 40px; font-size: 18px;
+    pointer-events: auto;
+  }
+  #bottombar {
+    padding: 18px 16px 26px; pointer-events: auto;
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  #hint {
+    color: rgba(255,255,255,0.85); font-size: 12.5px; text-align: center;
+    background: rgba(0,0,0,0.45); padding: 8px 14px; border-radius: 12px;
+    max-width: 88%; line-height: 1.4; backdrop-filter: blur(6px);
+  }
+  #status {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    color: #fff; font-size: 14px; text-align: center; background: rgba(0,0,0,0.6);
+    padding: 16px 22px; border-radius: 14px; max-width: 80%;
+  }
+  #credit {
+    position: absolute; bottom: 6px; left: 0; right: 0; text-align: center;
+    color: rgba(255,255,255,0.55); font-size: 10.5px; letter-spacing: 0.5px;
+    pointer-events: none;
+  }
+  #dots span {
+    display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: rgba(255,255,255,0.35); margin: 0 3px;
+  }
+  #dots span.active { background: #fff; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline autoplay muted></video>
+  <canvas id="output"></canvas>
+  <div id="status">Memuat model hand tracking...<br><span style="opacity:0.6;font-size:12px">Butuh koneksi internet & izin kamera</span></div>
+  <div id="credit">Dibuat oleh Dimzz Hosting</div>
+  <div id="overlay" style="display:none">
+    <div id="topbar">
+      <div class="pill"><span id="handCount">0</span> tangan terdeteksi</div>
+      <button id="switchCam">⟲</button>
+    </div>
+    <div id="bottombar">
+      <div class="pill" id="filterName">Mono</div>
+      <div id="hint">Buka telapak tangan (5 jari) ke kamera untuk buka portal — bisa 1 atau 2 tangan.<br>Ganti filter: tempelkan jempol+kelingking, atau dekatkan kedua telunjuk (2 tangan).</div>
+      <div id="dots"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const FILTERS = ["Mono","Dual-Tone","Pixelate","Invert","Sepia","Blur","Thermal","Sketch","Glitch","Neon","Galaxy"];
+let filterIndex = 0;
+let facingMode = "user";
+let lastSwitchTime = 0;
+const SWITCH_COOLDOWN = 900; // ms
+const PINCH_THRESH = 0.055; // normalized landmark distance
+
+const videoEl = document.getElementById("video");
+const canvas = document.getElementById("output");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+const statusEl = document.getElementById("status");
+const overlayEl = document.getElementById("overlay");
+const filterNameEl = document.getElementById("filterName");
+const handCountEl = document.getElementById("handCount");
+const dotsEl = document.getElementById("dots");
+const switchCamBtn = document.getElementById("switchCam");
+
+FILTERS.forEach((_, i) => {
+  const d = document.createElement("span");
+  if (i === 0) d.className = "active";
+  dotsEl.appendChild(d);
+});
+function updateFilterUI() {
+  filterNameEl.textContent = FILTERS[filterIndex];
+  [...dotsEl.children].forEach((d, i) => d.className = i === filterIndex ? "active" : "");
+}
+
+let handLandmarker = null;
+let stream = null;
+let lastVideoTime = -1;
+let cachedLandmarks = [];
+let lastDetectTime = 0;
+const DETECT_INTERVAL = 55; // ms, ~18fps deteksi (video preview tetap smooth di rAF)
+const filterCanvas = document.createElement("canvas");
+const filterCtx = filterCanvas.getContext("2d", { willReadFrequently: true });
+
+async function initModel() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minHandPresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+}
+
+let coverRect = { sx: 0, sy: 0, sw: 0, sh: 0 };
+
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  computeCoverRect();
+}
+
+function computeCoverRect() {
+  const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+  const cw = canvas.width, ch = canvas.height;
+  if (!vw || !vh || !cw || !ch) return;
+  const targetAspect = cw / ch;
+  const videoAspect = vw / vh;
+  let sx, sy, sw, sh;
+  if (videoAspect > targetAspect) {
+    sh = vh; sw = vh * targetAspect; sx = (vw - sw) / 2; sy = 0;
+  } else {
+    sw = vw; sh = vw / targetAspect; sx = 0; sy = (vh - sh) / 2;
+  }
+  coverRect = { sx, sy, sw, sh };
+}
+
+async function startCamera() {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+  }
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode, width: { ideal: 640 }, height: { ideal: 480 } },
+    audio: false
+  });
+  videoEl.srcObject = stream;
+  await new Promise(res => { videoEl.onloadedmetadata = () => { videoEl.play(); res(); }; });
+  resizeCanvas();
+}
+
+window.addEventListener("resize", resizeCanvas);
+window.addEventListener("orientationchange", () => setTimeout(resizeCanvas, 200));
+
+switchCamBtn.addEventListener("click", async () => {
+  facingMode = facingMode === "user" ? "environment" : "user";
+  try { await startCamera(); } catch (e) { console.error(e); }
+});
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y, (a.z||0) - (b.z||0));
+}
+
+// ---------- filter pixel ops (operate on ImageData region) ----------
+function applyFilterToImageData(imgData, name, t) {
+  const d = imgData.data;
+  const w = imgData.width, h = imgData.height;
+  switch (name) {
+    case "Mono": {
+      for (let i = 0; i < d.length; i += 4) {
+        const g = d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114;
+        d[i]=d[i+1]=d[i+2]=g;
+      }
+      break;
+    }
+    case "Invert": {
+      for (let i = 0; i < d.length; i += 4) {
+        d[i]=255-d[i]; d[i+1]=255-d[i+1]; d[i+2]=255-d[i+2];
+      }
+      break;
+    }
+    case "Sepia": {
+      for (let i = 0; i < d.length; i += 4) {
+        const r=d[i], g=d[i+1], b=d[i+2];
+        d[i]   = Math.min(255, r*0.393+g*0.769+b*0.189);
+        d[i+1] = Math.min(255, r*0.349+g*0.686+b*0.168);
+        d[i+2] = Math.min(255, r*0.272+g*0.534+b*0.131);
+      }
+      break;
+    }
+    case "Dual-Tone": {
+      const c1 = [15, 10, 60], c2 = [0, 230, 210];
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114) / 255;
+        d[i]   = c1[0] + (c2[0]-c1[0])*g;
+        d[i+1] = c1[1] + (c2[1]-c1[1])*g;
+        d[i+2] = c1[2] + (c2[2]-c1[2])*g;
+      }
+      break;
+    }
+    case "Thermal": {
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114) / 255;
+        let r,gr,b;
+        if (g < 0.35) { r=0; gr=g/0.35*255; b=255; }
+        else if (g < 0.6) { r=(g-0.35)/0.25*255; gr=255; b=255-(g-0.35)/0.25*255; }
+        else if (g < 0.85) { r=255; gr=255-(g-0.6)/0.25*255; b=0; }
+        else { r=255; gr=(g-0.85)/0.15*180; b=0; }
+        d[i]=r; d[i+1]=gr; d[i+2]=b;
+      }
+      break;
+    }
+    case "Pixelate": {
+      const block = Math.max(4, Math.floor(w/24));
+      for (let by = 0; by < h; by += block) {
+        for (let bx = 0; bx < w; bx += block) {
+          let r=0,g=0,b=0,c=0;
+          for (let y = by; y < Math.min(by+block,h); y++) {
+            for (let x = bx; x < Math.min(bx+block,w); x++) {
+              const i = (y*w+x)*4; r+=d[i]; g+=d[i+1]; b+=d[i+2]; c++;
+            }
+          }
+          r/=c; g/=c; b/=c;
+          for (let y = by; y < Math.min(by+block,h); y++) {
+            for (let x = bx; x < Math.min(bx+block,w); x++) {
+              const i = (y*w+x)*4; d[i]=r; d[i+1]=g; d[i+2]=b;
+            }
+          }
+        }
+      }
+      break;
+    }
+    case "Blur": {
+      boxBlur(d, w, h, 3);
+      break;
+    }
+    case "Sketch": {
+      const gray = new Float32Array(w*h);
+      for (let i=0,p=0; i<d.length; i+=4,p++) gray[p] = d[i]*0.299+d[i+1]*0.587+d[i+2]*0.114;
+      for (let y=1; y<h-1; y++) {
+        for (let x=1; x<w-1; x++) {
+          const p = y*w+x;
+          const gx = gray[p-1]-gray[p+1];
+          const gy = gray[p-w]-gray[p+w];
+          const edge = Math.min(255, Math.sqrt(gx*gx+gy*gy)*1.8);
+          const v = 255 - edge;
+          const i = p*4;
+          d[i]=d[i+1]=d[i+2]=v;
+        }
+      }
+      break;
+    }
+    case "Glitch": {
+      const rowShift = 10 + Math.floor(Math.sin(t/70)*6);
+      for (let y = 0; y < h; y++) {
+        if (Math.random() < 0.12) {
+          const shift = (Math.random()*rowShift*2 - rowShift)|0;
+          const row = new Uint8ClampedArray(d.buffer.slice((y*w)*4, (y*w+w)*4));
+          for (let x = 0; x < w; x++) {
+            const sx = ((x+shift)%w+w)%w;
+            const i = (y*w+x)*4, si = sx*4;
+            d[i] = row[si]; d[i+2] = row[si+2];
+          }
+        }
+      }
+      for (let i = 0; i < d.length; i += 4) {
+        if (Math.random() < 0.02) { d[i]=255; d[i+1]=0; d[i+2]=255; }
+      }
+      break;
+    }
+    case "Neon": {
+      const gray = new Float32Array(w*h);
+      for (let i=0,p=0; i<d.length; i+=4,p++) gray[p] = d[i]*0.299+d[i+1]*0.587+d[i+2]*0.114;
+      for (let y=1; y<h-1; y++) {
+        for (let x=1; x<w-1; x++) {
+          const p = y*w+x;
+          const gx = gray[p-1]-gray[p+1];
+          const gy = gray[p-w]-gray[p+w];
+          const edge = Math.min(255, Math.sqrt(gx*gx+gy*gy)*2.2);
+          const i = p*4;
+          const hue = (t/15 + x*0.5) % 360;
+          if (edge > 40) {
+            const [r,g,b] = hsvToRgb(hue/360, 1, edge/255);
+            d[i]=r; d[i+1]=g; d[i+2]=b;
+          } else {
+            d[i]=d[i+1]=d[i+2]=8;
+          }
+        }
+      }
+      break;
+    }
+    case "Galaxy": {
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114) / 255;
+        d[i]   = 40 + g*140;
+        d[i+1] = 10 + g*60;
+        d[i+2] = 90 + g*165;
+      }
+      const starCount = Math.floor(w*h/900);
+      for (let s = 0; s < starCount; s++) {
+        const x = (Math.abs(Math.sin(s*12.9898 + t*0.0005))*w)|0;
+        const y = (Math.abs(Math.sin(s*78.233 + t*0.0007))*h)|0;
+        const i = (y*w+x)*4;
+        const b = 180 + Math.random()*75;
+        if (i>=0 && i<d.length-4) { d[i]=b; d[i+1]=b; d[i+2]=255; }
+      }
+      break;
+    }
+  }
+}
+
+function boxBlur(d, w, h, radius) {
+  const src = new Uint8ClampedArray(d);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r=0,g=0,b=0,c=0;
+      for (let dy=-radius; dy<=radius; dy++) {
+        const yy = y+dy; if (yy<0||yy>=h) continue;
+        for (let dx=-radius; dx<=radius; dx++) {
+          const xx = x+dx; if (xx<0||xx>=w) continue;
+          const i = (yy*w+xx)*4;
+          r+=src[i]; g+=src[i+1]; b+=src[i+2]; c++;
+        }
+      }
+      const i = (y*w+x)*4;
+      d[i]=r/c; d[i+1]=g/c; d[i+2]=b/c;
+    }
+  }
+}
+
+function hsvToRgb(h, s, v) {
+  let r,g,b;
+  const i = Math.floor(h*6);
+  const f = h*6-i, p=v*(1-s), q=v*(1-f*s), tt=v*(1-(1-f)*s);
+  switch (i%6) {
+    case 0: r=v;g=tt;b=p; break;
+    case 1: r=q;g=v;b=p; break;
+    case 2: r=p;g=v;b=tt; break;
+    case 3: r=p;g=q;b=v; break;
+    case 4: r=tt;g=p;b=v; break;
+    case 5: r=v;g=p;b=q; break;
+  }
+  return [r*255, g*255, b*255];
+}
+
+// ---------- main loop ----------
+function polygonPath(ctx, pts) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+}
+
+function smoothClosedPath(ctx, pts) {
+  const n = pts.length;
+  if (n < 3) { polygonPath(ctx, pts); return; }
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n], p1 = pts[i], p2 = pts[(i + 1) % n], p3 = pts[(i + 2) % n];
+    const cp1x = p1.x + (p2.x - p0.x) / 6, cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6, cp2y = p2.y - (p3.y - p1.y) / 6;
+    if (i === 0) ctx.moveTo(p1.x, p1.y);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+  }
+  ctx.closePath();
+}
+
+function convexHull(points) {
+  const pts = points.slice().sort((a, b) => a.x - b.x || a.y - b.y);
+  if (pts.length < 3) return pts;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  upper.pop(); lower.pop();
+  return lower.concat(upper);
+}
+
+async function loop() {
+  requestAnimationFrame(loop);
+  if (!handLandmarker || videoEl.readyState < 2) return;
+  const now = performance.now();
+  if (videoEl.currentTime === lastVideoTime) return;
+  lastVideoTime = videoEl.currentTime;
+
+  if (now - lastDetectTime > DETECT_INTERVAL) {
+    const result = handLandmarker.detectForVideo(videoEl, now);
+    cachedLandmarks = result.landmarks || [];
+    lastDetectTime = now;
+  }
+  const w = canvas.width, h = canvas.height;
+  const { sx, sy, sw, sh } = coverRect;
+
+  ctx.save();
+  if (facingMode === "user") {
+    ctx.translate(w, 0); ctx.scale(-1, 1);
+  }
+  ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, w, h);
+  ctx.restore();
+
+  const hands = cachedLandmarks;
+  handCountEl.textContent = hands.length;
+
+  const toPx = (lm) => {
+    const vx = lm.x * videoEl.videoWidth;
+    const vy = lm.y * videoEl.videoHeight;
+    let x = (vx - sx) * (w / sw);
+    const y = (vy - sy) * (h / sh);
+    if (facingMode === "user") x = w - x;
+    return { x, y };
+  };
+
+  // gesture: filter switching
+  if (hands.length >= 1) {
+    for (const lm of hands) {
+      const dPinchSwitch = dist(lm[4], lm[20]);
+      if (dPinchSwitch < PINCH_THRESH && now - lastSwitchTime > SWITCH_COOLDOWN) {
+        filterIndex = (filterIndex + 1) % FILTERS.length;
+        lastSwitchTime = now;
+        updateFilterUI();
+      }
+    }
+  }
+  if (hands.length === 2) {
+    const dIndex = dist(hands[0][8], hands[1][8]);
+    if (dIndex < PINCH_THRESH && now - lastSwitchTime > SWITCH_COOLDOWN) {
+      filterIndex = (filterIndex + 1) % FILTERS.length;
+      lastSwitchTime = now;
+      updateFilterUI();
+    }
+  }
+
+  // portal: dari SEMUA tangan yang terlihat (1 atau 2), pakai 5 ujung jari tiap tangan
+  const tipIdx = [4, 8, 12, 16, 20];
+  let portalPts = [];
+  for (const lm of hands) {
+    for (const idx of tipIdx) portalPts.push(toPx(lm[idx]));
+  }
+
+  if (portalPts.length >= 3) {
+    const hull = convexHull(portalPts);
+    if (hull.length >= 3) {
+      const xs = hull.map(p=>p.x), ys = hull.map(p=>p.y);
+      const minX = Math.max(0, Math.min(...xs)), maxX = Math.min(w, Math.max(...xs));
+      const minY = Math.max(0, Math.min(...ys)), maxY = Math.min(h, Math.max(...ys));
+      const rw = Math.max(1, maxX-minX), rh = Math.max(1, maxY-minY);
+
+      if (rw > 10 && rh > 10) {
+        const scale = Math.min(1, 220 / Math.max(rw, rh));
+        const fw = Math.max(1, Math.round(rw * scale));
+        const fh = Math.max(1, Math.round(rh * scale));
+        filterCanvas.width = fw;
+        filterCanvas.height = fh;
+        filterCtx.drawImage(canvas, minX, minY, rw, rh, 0, 0, fw, fh);
+        const region = filterCtx.getImageData(0, 0, fw, fh);
+        applyFilterToImageData(region, FILTERS[filterIndex], now);
+        filterCtx.putImageData(region, 0, 0);
+
+        ctx.save();
+        smoothClosedPath(ctx, hull);
+        ctx.clip();
+        ctx.drawImage(filterCanvas, 0, 0, fw, fh, minX, minY, rw, rh);
+        ctx.restore();
+
+        ctx.save();
+        smoothClosedPath(ctx, hull);
+        ctx.strokeStyle = "rgba(255,255,255,0.85)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // draw fingertip dots for feedback
+  ctx.fillStyle = "rgba(0,255,200,0.9)";
+  for (const lm of hands) {
+    for (const idx of [4,8,20]) {
+      const p = toPx(lm[idx]);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 5, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+}
+
+(async function boot() {
+  try {
+    statusEl.textContent = "Meminta izin kamera...";
+    await startCamera();
+    statusEl.textContent = "Memuat model hand tracking (sekali saja, butuh internet)...";
+    await initModel();
+    statusEl.style.display = "none";
+    overlayEl.style.display = "flex";
+    updateFilterUI();
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    statusEl.innerHTML = "Gagal memulai.<br><span style='opacity:0.7;font-size:12px'>" +
+      (e.message || e) + "</span><br><br>Pastikan izin kamera diizinkan dan buka lewat HTTPS.";
+  }
+})();
+</script>
+</body>
+</html>
